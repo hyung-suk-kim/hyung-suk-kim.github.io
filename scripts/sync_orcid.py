@@ -6,6 +6,7 @@ Required environment variables:
   ORCID_CLIENT_SECRET
 Optional:
   ORCID_ID (defaults to Hyung Suk Kim's ORCID)
+  OPENALEX_API_KEY (optional secondary journal metadata provider)
 """
 from __future__ import annotations
 
@@ -13,6 +14,8 @@ import json
 import os
 import re
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -29,7 +32,16 @@ CLIENT_ID = os.getenv("ORCID_CLIENT_ID", "")
 CLIENT_SECRET = os.getenv("ORCID_CLIENT_SECRET", "")
 API = "https://pub.orcid.org/v3.0"
 TOKEN_URL = "https://orcid.org/oauth/token"
-UA = "hsk-orcid-site/2.0 (GitHub Pages scholarly profile)"
+UA = "hsk-orcid-site/3.0 (GitHub Pages scholarly profile)"
+OPENALEX_API_KEY = os.getenv("OPENALEX_API_KEY", "")
+# Verified print/electronic ISSNs; only title metadata, never review records.
+VERIFIED_TITLES = {
+    "2158-1606": "Journal of Information Display",
+    "1598-0316": "Journal of Information Display",
+    "1089-7690": "The Journal of Chemical Physics",
+    "0021-9606": "The Journal of Chemical Physics",
+}
+
 
 
 def request_json(url: str, *, method: str = "GET", headers=None, data=None):
@@ -233,58 +245,137 @@ def issn_from_group_id(group_id):
     return f"{m.group(1).upper()}-{m.group(2).upper()}"
 
 
-def resolve_journal_title_from_issn(issn, cache):
-    """Resolve an ISSN to a journal title for display.
-
-    ORCID often stores only the ISSN group id plus the publisher as the convening
-    organization. Crossref is used only to turn that ISSN into a human-readable
-    journal title; ORCID remains the source of the review activity itself.
-    """
-    if not issn:
+def journal_title(raw, *excluded):
+    """Accept a nonempty title, not an organization name or an ISSN label."""
+    if isinstance(raw, dict):
+        return journal_title(raw.get("value") or raw.get("title"), *excluded)
+    if isinstance(raw, list):
+        return next((t for x in raw if (t := journal_title(x, *excluded))), None)
+    if not isinstance(raw, str):
         return None
-    if issn in cache:
-        return cache[issn]
-    title = None
-    try:
-        url = f"https://api.crossref.org/journals/{urllib.parse.quote(issn)}"
-        req = urllib.request.Request(
-            url,
-            headers={"Accept": "application/json", "User-Agent": UA},
-        )
-        with urllib.request.urlopen(req, timeout=15) as r:
-            body = json.loads(r.read().decode("utf-8"))
-        message = body.get("message") or {}
-        raw = message.get("title")
-        if isinstance(raw, list):
-            title = next((str(x).strip() for x in raw if str(x).strip()), None)
-        elif raw:
-            title = str(raw).strip()
-    except Exception as e:
-        print(f"warning: failed to resolve ISSN {issn}: {e}", file=sys.stderr)
-    cache[issn] = title
+    title = " ".join(raw.split())
+    key = lambda x: re.sub(r"[^a-z0-9]", "", str(x or "").casefold())
+    blocked = ("Peer review", "Springer Nature", "AIP Publishing LLC", *excluded)
+    if not title or title.startswith("Journal (ISSN ") or key(title) in {key(x) for x in blocked}:
+        return None
+    if re.fullmatch(r"(?:ISSN[:\s]*)?[0-9]{4}-?[0-9Xx]{4}", title, re.I):
+        return None
     return title
 
 
-def normalize_peer_review(pr, journal_cache):
+def metadata_json(url, provider):
+    # Do not log the URL or exception text: OpenAlex URLs can include a secret.
+    for attempt in range(2):
+        try:
+            result = request_json(url, headers={"Accept": "application/json"})
+            return result if isinstance(result, dict) else {}
+        except urllib.error.HTTPError as e:
+            retry = e.code in (408, 429, 500, 502, 503, 504)
+            reason = f"HTTP {e.code}"
+        except (OSError, ValueError) as e:
+            retry = True
+            reason = type(e).__name__
+        if retry and attempt == 0:
+            time.sleep(1)
+            continue
+        print(f"warning: {provider} metadata unavailable ({reason})", file=sys.stderr)
+        return {}
+    return {}
+
+
+def load_journal_cache(previous):
+    """Reuse successful titles across runs, never cache a failed lookup."""
+    cache = {}
+    for issn, title in (previous.get("meta", {}).get("journal_title_cache") or {}).items():
+        if re.fullmatch(r"[0-9]{4}-[0-9X]{4}", issn) and journal_title(title):
+            cache[issn] = journal_title(title)
+    # Bootstrap from existing records, ignoring publisher-name fallbacks.
+    candidates = {}
+    for item in previous.get("peer_reviews", []):
+        issn = item.get("issn") or issn_from_group_id(item.get("group_id"))
+        title = journal_title(item.get("outlet"), item.get("organization"), item.get("source_name"), item.get("group_id"))
+        if issn and title:
+            candidates.setdefault(issn, set()).add(title)
+    for issn, titles in candidates.items():
+        if len(titles) == 1:
+            cache.setdefault(issn, next(iter(titles)))
+    cache.update(VERIFIED_TITLES)
+    return cache
+
+
+def resolve_journal_title_from_issn(issn, cache, attempted, *excluded):
+    if not issn:
+        return None
+    if title := journal_title(cache.get(issn), *excluded):
+        return title
+    if issn in attempted:
+        return None
+    attempted.add(issn)
+    url = f"https://api.crossref.org/journals/{urllib.parse.quote(issn)}"
+    message = metadata_json(url, "Crossref journals").get("message") or {}
+    title = journal_title(message.get("title"), message.get("publisher"), *excluded)
+    aliases = message.get("ISSN") or []
+    if aliases and issn not in aliases:
+        title = None
+    if title:
+        for alias in aliases:
+            if isinstance(alias, str) and re.fullmatch(r"[0-9]{4}-[0-9X]{4}", alias):
+                cache.setdefault(alias, title)
+    if not title:
+        # Independent lookup path within Crossref; only exact ISSN matches.
+        query = urllib.parse.urlencode({"filter": f"issn:{issn},type:journal-article", "rows": 5, "select": "ISSN,container-title,publisher"})
+        message = metadata_json(f"https://api.crossref.org/works?{query}", "Crossref works").get("message") or {}
+        titles = set()
+        for item in message.get("items") or []:
+            if issn in (item.get("ISSN") or []):
+                candidate = journal_title(item.get("container-title"), item.get("publisher"), *excluded)
+                if candidate:
+                    titles.add(candidate)
+        if len(titles) == 1:
+            title = next(iter(titles))
+    if not title and OPENALEX_API_KEY:
+        query = urllib.parse.urlencode({"api_key": OPENALEX_API_KEY})
+        source = metadata_json(f"https://api.openalex.org/sources/issn:{issn}?{query}", "OpenAlex")
+        aliases = set(source.get("issn") or []) | {source.get("issn_l")}
+        if issn in aliases and source.get("type") == "journal":
+            title = journal_title(source.get("display_name"), source.get("host_organization_name"), *excluded)
+            if title:
+                for alias in aliases:
+                    if isinstance(alias, str) and re.fullmatch(r"[0-9]{4}-[0-9X]{4}", alias):
+                        cache.setdefault(alias, title)
+    if title:
+        cache[issn] = title
+    return title
+
+
+def normalize_peer_review(pr, journal_cache, attempted=None):
+    if attempted is None:
+        attempted = set()
     group_id = first_value(pr, ("review-group-id",))
     issn = issn_from_group_id(group_id)
-
-    # Prefer an explicit journal/container name from ORCID. If it is absent,
-    # resolve the ORCID ISSN group id to the journal title. Only then fall back
-    # to the convening organization (normally the publisher).
-    explicit_outlet = first_value(
-        pr,
-        ("subject-container-name", "title"),
-        ("subject-container-name",),
-    )
-    resolved_outlet = resolve_journal_title_from_issn(issn, journal_cache)
     organization = first_value(pr, ("convening-organization", "name"), ("organization", "name"))
-    outlet = explicit_outlet or resolved_outlet or organization or group_id or "Peer review"
+    source_name = first_value(pr, ("source", "source-name"),)
+    explicit_outlet = journal_title(first_value(
+        pr, ("subject-container-name", "title"), ("subject-container-name",),
+    ), organization, source_name, group_id)
+    if issn:
+        # Stable known titles take priority over publisher aliases in ORCID.
+        outlet = VERIFIED_TITLES.get(issn) or journal_title(journal_cache.get(issn), organization, source_name)
+        if not outlet and explicit_outlet:
+            outlet = explicit_outlet
+            journal_cache[issn] = outlet
+        if not outlet:
+            outlet = resolve_journal_title_from_issn(issn, journal_cache, attempted, organization, source_name)
+        if not outlet:
+            outlet = f"Journal (ISSN {issn})"
+            print(f"warning: unresolved journal ISSN {issn}; will retry next sync", file=sys.stderr)
+    else:
+        # Non-journal peer review (e.g. grant panel) may have only an organization.
+        outlet = explicit_outlet or organization or group_id or "Peer review"
 
     url = first_value(pr, ("review-url",), ("url",))
     review_type = first_value(pr, ("review-type",), ("type",))
     role = first_value(pr, ("reviewer-role",))
-    source_name = first_value(pr, ("source", "source-name"),)
 
     # ORCID v3.0 uses review-completion-date.
     year = to_int(first_value(pr, ("review-completion-date", "year"),))
@@ -318,20 +409,28 @@ def normalize_peer_review(pr, journal_cache):
 
 def sync_peer_reviews(auth):
     peer_reviews = []
-    journal_cache = {}
-    try:
-        summary = request_json(f"{API}/{ORCID_ID}/peer-reviews", headers=auth)
-        puts: set[int] = set()
-        collect_put_codes(summary, puts)
-        for put in sorted(puts):
-            try:
-                detail = request_json(f"{API}/{ORCID_ID}/peer-review/{put}", headers=auth)
-            except Exception as e:
-                print(f"warning: failed to fetch peer-review put-code {put}: {e}", file=sys.stderr)
-                continue
-            peer_reviews.append(normalize_peer_review(detail, journal_cache))
-    except Exception as e:
-        print(f"warning: peer-review sync unavailable: {e}", file=sys.stderr)
+    previous = json.loads(OUT_REVIEWS.read_text(encoding="utf-8")) if OUT_REVIEWS.exists() else {}
+    journal_cache = load_journal_cache(previous)
+    attempted = set()
+    # Fail closed on incomplete ORCID responses: never publish a truncated list.
+    summary = request_json(f"{API}/{ORCID_ID}/peer-reviews", headers=auth)
+    if not isinstance(summary, dict) or "peer-review-group" not in summary:
+        raise RuntimeError("Unexpected ORCID peer-review response; existing JSON retained")
+    groups = summary["peer-review-group"]
+    if not isinstance(groups, list):
+        raise RuntimeError("Unexpected ORCID peer-review groups; existing JSON retained")
+    puts: set[int] = set()
+    collect_put_codes(groups, puts)
+    if groups and not puts:
+        raise RuntimeError("ORCID returned groups without put codes; existing JSON retained")
+    for put in sorted(puts):
+        detail = request_json(f"{API}/{ORCID_ID}/peer-review/{put}", headers=auth)
+        if not isinstance(detail, dict) or to_int(detail.get("put-code")) != put:
+            raise RuntimeError(f"Invalid ORCID peer-review detail {put}; existing JSON retained")
+        if str(detail.get("visibility", "public")).lower() != "public":
+            continue
+        peer_reviews.append(normalize_peer_review(detail, journal_cache, attempted))
+    # A valid empty list is authoritative (e.g. reviews made private/deleted).
 
     peer_reviews.sort(
         key=lambda x: (
@@ -347,10 +446,13 @@ def sync_peer_reviews(auth):
             "orcid": ORCID_ID,
             "last_synced": datetime.now(timezone.utc).isoformat(),
             "source": "ORCID Public API v3.0",
+            "journal_title_cache": dict(sorted(journal_cache.items())),
         },
         "peer_reviews": peer_reviews,
     }
-    OUT_REVIEWS.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp = OUT_REVIEWS.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(OUT_REVIEWS)
     print(f"Synced {len(peer_reviews)} ORCID peer reviews -> {OUT_REVIEWS.relative_to(ROOT)}")
 
 
